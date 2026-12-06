@@ -958,3 +958,58 @@ test('watchWeapp incrementally updates changed outputs without replacing unchang
   const wxmlStatAfter = await fs.stat(join(output, 'templates/node.wxml'));
   assert.equal(wxmlStatAfter.mtimeMs, wxmlStatBefore.mtimeMs, 'unchanged templates keep their mtime in watch mode');
 });
+
+test(
+  'watchWeapp moves a chunk to the subpackage when the main page stops importing it',
+  { timeout: 10_000 },
+  async (t) => {
+    const config = {
+      pages: { 'pages/index/index': './Main.tsx' },
+      subpackages: [{ root: 'feature', pages: { 'one/index': './One.tsx', 'two/index': './Two.tsx' } }],
+    };
+    const entry = (suffix: string) =>
+      `import { Text } from 'react-native'; import { label } from './shared'; export default () => <Text>{label + '${suffix}'}</Text>;`;
+    const { cwd } = await fixture(
+      t,
+      {
+        'Main.tsx': entry('-main'),
+        'One.tsx': entry('-one'),
+        'Two.tsx': entry('-two'),
+        'shared.ts': `export const label = 'feature-chunk-label';`,
+      },
+      config,
+    );
+    let builds = 0;
+    let resolveRebuild!: () => void;
+    let rejectRebuild!: (error: unknown) => void;
+    const rebuilt = new Promise<void>((resolve, reject) => {
+      resolveRebuild = resolve;
+      rejectRebuild = reject;
+    });
+    const handle = await watchWeapp(config, cwd, {
+      onBuild() {
+        if (++builds === 2) resolveRebuild();
+      },
+      onError: rejectRebuild,
+    });
+    t.after(() => handle.close());
+    async function labelPaths() {
+      const files = (await readdir(handle.output, { recursive: true })).filter((file) => file.endsWith('.js'));
+      const codes = await Promise.all(files.map((file) => readFile(join(handle.output, file), 'utf8')));
+      return files.filter((_, index) => codes[index].includes('feature-chunk-label'));
+    }
+    const before = await labelPaths();
+    assert.equal(before.length, 1);
+    assert.equal(dirname(before[0]), 'chunks');
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await writeFile(
+      join(cwd, 'Main.tsx'),
+      `import { Text } from 'react-native'; export default () => <Text>Main</Text>;`,
+    );
+    await rebuilt;
+    const after = await labelPaths();
+    assert.equal(after.length, 1);
+    assert.equal(dirname(after[0]), join('feature', 'chunks'));
+  },
+);

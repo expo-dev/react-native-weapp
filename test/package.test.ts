@@ -1314,9 +1314,13 @@ test('hosts pruning reduces node.wxml and splits WeappMap/WeappVideo/WeappWebVie
 test('subpackages, independent subpackages, preloadRule, and remote fonts build cleanly', async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), 'react-native-weapp-subpkg-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
-  await mkdir(join(cwd, 'src/normal'), { recursive: true });
   await mkdir(join(cwd, 'src/indep'), { recursive: true });
-  await writeFile(join(cwd, 'src/normal/shared.ts'), `export const sharedMsg = 'normal-sub-shared';`);
+  await writeFile(
+    join(cwd, 'src/shared.ts'),
+    `import { sharedMsg } from './cross'; export const localMsg = sharedMsg + ':normal-sub-shared';`,
+  );
+  await writeFile(join(cwd, 'src/cross.ts'), `export const sharedMsg = 'cross-sub-shared';`);
+  await writeFile(join(cwd, 'src/deferred.ts'), `export const deferred = 'normal-sub-deferred';`);
   await writeFile(
     join(cwd, 'src/Main.tsx'),
     `import { Text } from 'react-native';
@@ -1325,12 +1329,17 @@ test('subpackages, independent subpackages, preloadRule, and remote fonts build 
   );
   await writeFile(join(cwd, 'src/big.ttf'), 'FONT_BYTES'.repeat(30));
   await writeFile(
-    join(cwd, 'src/normal/One.tsx'),
-    `import { Text } from 'react-native'; import { sharedMsg } from './shared'; export default () => <Text>{sharedMsg + ':1'}</Text>;`,
+    join(cwd, 'src/One.tsx'),
+    `import { Pressable, Text } from 'react-native'; import { localMsg } from './shared';
+     export default () => <Pressable onPress={() => import('./deferred')}><Text>{localMsg + ':1'}</Text></Pressable>;`,
   );
   await writeFile(
-    join(cwd, 'src/normal/Two.tsx'),
-    `import { Text } from 'react-native'; import { sharedMsg } from './shared'; export default () => <Text>{sharedMsg + ':2'}</Text>;`,
+    join(cwd, 'src/Two.tsx'),
+    `import { Text } from 'react-native'; import { localMsg } from './shared'; export default () => <Text>{localMsg + ':2'}</Text>;`,
+  );
+  await writeFile(
+    join(cwd, 'src/Other.tsx'),
+    `import { Text } from 'react-native'; import { sharedMsg } from './cross'; export default () => <Text>{sharedMsg}</Text>;`,
   );
   await writeFile(
     join(cwd, 'src/indep/Page.tsx'),
@@ -1342,7 +1351,8 @@ test('subpackages, independent subpackages, preloadRule, and remote fonts build 
     `export default {
       pages: { 'pages/index/index': './src/Main.tsx' },
       subpackages: [
-        { root: 'pkgA', name: 'packA', pages: { 'one/index': './src/normal/One.tsx', 'two/index': './src/normal/Two.tsx' } },
+        { root: 'pkgA', name: 'packA', pages: { 'one/index': './src/One.tsx', 'two/index': './src/Two.tsx' } },
+        { root: 'pkgB', pages: { 'other/index': './src/Other.tsx' } },
         { root: 'pkgIndep', pages: { 'home/index': './src/indep/Page.tsx' }, independent: true },
       ],
       preloadRule: { 'pages/index/index': { network: 'wifi', packages: ['packA'] } },
@@ -1356,9 +1366,34 @@ test('subpackages, independent subpackages, preloadRule, and remote fonts build 
   assert.deepEqual(appJson.pages, ['pages/index/index']);
   assert.deepEqual(appJson.subpackages, [
     { root: 'pkgA', name: 'packA', pages: ['one/index', 'two/index'] },
+    { root: 'pkgB', pages: ['other/index'] },
     { root: 'pkgIndep', pages: ['home/index'], independent: true },
   ]);
   assert.deepEqual(appJson.preloadRule, { 'pages/index/index': { network: 'wifi', packages: ['packA'] } });
+
+  const outputModules = await Promise.all(
+    (await readdir(out, { recursive: true }))
+      .filter((file) => file.endsWith('.js'))
+      .map(async (file) => ({ file, code: await readFile(join(out, file), 'utf8') })),
+  );
+  for (const [label, directory] of [
+    ['normal-sub-shared', 'pkgA/chunks'],
+    ['normal-sub-deferred', 'pkgA/chunks'],
+    ['cross-sub-shared', 'chunks'],
+  ]) {
+    const files = outputModules.filter(({ code }) => code.includes(label)).map(({ file }) => dirname(file));
+    assert.deepEqual(files, [join(directory)], label);
+  }
+  const loadPage = loadProject(out);
+  for (const [route, expected] of [
+    ['pkgA/one/index', 'cross-sub-shared:normal-sub-shared:1'],
+    ['pkgA/two/index', 'cross-sub-shared:normal-sub-shared:2'],
+    ['pkgB/other/index', 'cross-sub-shared'],
+  ]) {
+    const { page } = loadPage(route);
+    assert.equal(allText(page.data.tree, page.weappInstances).trim(), expected);
+    page.onUnload();
+  }
 
   // Normal subpackage pages use root templates; independent subpackage is self-contained.
   assert.match(await readFile(join(out, 'pkgA/one/index.wxml'), 'utf8'), /src="\/templates\/node\.wxml"/);

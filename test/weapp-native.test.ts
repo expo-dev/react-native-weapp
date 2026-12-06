@@ -59,6 +59,14 @@ const appSource = `
         sharedMap.markers.push({ id: 2, latitude: 40.2, longitude: 117.7, iconPath: '/second.png' });
         setVersion(1);
       }}><Text>Update</Text></Pressable>
+      <Pressable testID="map-center" onPress={() => {
+        sharedMap.longitude = 120;
+        setVersion(2);
+      }}><Text>Center</Text></Pressable>
+      <Pressable testID="map-clear-markers" onPress={() => {
+        delete sharedMap.markers;
+        setVersion(3);
+      }}><Text>Clear markers</Text></Pressable>
       <Pressable testID="switch" onPress={() => setKind((value) => value === 'map' ? 'video' : 'web-view')}><Text>Switch</Text></Pressable>
       <Pressable testID="remove" onPress={() => setVisible(false)}><Text>Remove</Text></Pressable>
     </View>;
@@ -437,6 +445,25 @@ test(
       send('map-test', 'markertap', updatedDetail);
       assert.equal(probe.events.at(-1).version, 1, 'event dispatch uses the current callback closure');
       assert.equal(probe.events.at(-1).event.nativeEvent, updatedDetail);
+
+      const previousMarkers = find('map-test').attributes.markers;
+      const beforeCenter = patches.length;
+      send('map-center', 'tap');
+      const mapPatchSince = (index: number) =>
+        patches
+          .slice(index)
+          .flatMap((patch) => Object.entries(patch))
+          .filter(([path]) => path.startsWith('tree[0].children[0].attributes'));
+      const centerPatch = mapPatchSince(beforeCenter);
+      assert.deepEqual(centerPatch, [['tree[0].children[0].attributes.longitude', 120]]);
+      assert.equal(find('map-test').attributes.markers, previousMarkers);
+
+      const beforeClear = patches.length;
+      send('map-clear-markers', 'tap');
+      assert.deepEqual(mapPatchSince(beforeClear), [
+        ['tree[0].children[0].attributes', { id: 'map-native', longitude: 120, latitude: 39.9 }],
+      ]);
+      assert.equal(Object.hasOwn(find('map-test').attributes, 'markers'), false);
 
       const oldMap = find('switchable');
       assert.equal(oldMap.type, 'map');

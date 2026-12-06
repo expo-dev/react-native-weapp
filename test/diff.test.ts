@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { diffTree } from '../packages/runtime/src/runtime/diff.js';
+import { applyDiffUpdates, diffTree, type DataSplice } from '../packages/runtime/src/runtime/diff.js';
 import { encodeKeyedChildren } from '../packages/runtime/src/runtime/keyed-children.js';
 import { keyedChildrenBuckets } from '../packages/host-spec/src/host.js';
 
@@ -85,6 +85,38 @@ function scoped(tree: Tree, nested: boolean): Tree {
 function scopePath(nested: boolean): string {
   return nested ? 'tree[0].children[0].children' : 'tree';
 }
+
+test('replacing a reordered array drops covered splices and preserves sibling splices', () => {
+  const rows = [host(10), host(11), host(12)];
+  const retained = host(20, rows);
+  const siblings = list(19);
+  const previous = [host(1, rows), host(2, [retained, ...siblings])];
+  const remaining = [rows[0], rows[2]];
+  const next = [
+    update(previous[0], { children: remaining }),
+    update(previous[1], { children: [update(retained, { children: remaining }), ...[...siblings].reverse()] }),
+  ];
+  const splices: DataSplice[] = [];
+  const patch = diffTree(previous, next, 'tree', splices);
+  assert.deepEqual(Object.keys(patch), ['tree[1].children']);
+  assert.deepEqual(splices, [{ path: ['tree', 0, 'children'], index: 1, delCount: 1, inserts: [] }]);
+
+  let data = { tree: structuredClone(previous) };
+  applyDiffUpdates(
+    {
+      spliceArrayDataOnPath(path: (string | number)[], index: number, count: number, inserts: HostNode[]) {
+        path.reduce<any>((value, key) => value[key], data).splice(index, count, ...inserts);
+      },
+      applyDataUpdates() {},
+      setData(delta: Patch) {
+        data = applyPatch(data, delta) as typeof data;
+      },
+    },
+    splices,
+    patch,
+  );
+  assert.deepEqual(data.tree, next);
+});
 
 test('keyed children remove a whole bucket entry and update retained rows without conflicting paths', () => {
   const first = row(1);

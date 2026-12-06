@@ -1,6 +1,6 @@
-import { cp, mkdir, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
-import { rolldown, watch } from 'rolldown';
+import { cp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve, sep } from 'node:path';
+import { rolldown, watch, type OutputOptions, type Plugin } from 'rolldown';
 import { hosts } from '@react-native-weapp/host-spec';
 import { animWxsSource, entrySource, segmentEntrySource, templatesSource } from './template.js';
 import { createStaticIslandsPlugin } from './static-islands-compiler.js';
@@ -73,6 +73,49 @@ function collectReferencedHosts(output: any) {
   return referenced;
 }
 
+function subpackageChunks(entryPackages: Map<string, string[]>, targetDir: string) {
+  const mainChunkName = 'chunks/[name]-[hash].js';
+  const modulePackages = new Map<string, string>();
+  let written = new Set<string>();
+  const plugin: Plugin = {
+    name: 'react-native-weapp-subpackage-chunks',
+    buildEnd(error) {
+      modulePackages.clear();
+      if (error) return;
+      for (const [root, entries] of entryPackages) {
+        const visited = new Set<string>();
+        const pending = entries.map((entry) => entry.split(sep).join('/'));
+        while (pending.length) {
+          const id = pending.pop()!;
+          if (visited.has(id)) continue;
+          visited.add(id);
+          const mod = this.getModuleInfo(id);
+          if (!mod) continue;
+          const existing = modulePackages.get(id);
+          // The empty root represents both main-package and cross-package modules.
+          modulePackages.set(id, existing === undefined || existing === root ? root : '');
+          for (const dependency of mod.importedIds) pending.push(dependency);
+          for (const dependency of mod.dynamicallyImportedIds) pending.push(dependency);
+        }
+      }
+    },
+    async writeBundle(_options, bundle) {
+      const current = new Set(Object.keys(bundle));
+      // Watch builds can move a chunk across package roots as its consumers change.
+      await Promise.all(
+        [...written].filter((name) => !current.has(name)).map((name) => rm(join(targetDir, name), { force: true })),
+      );
+      written = current;
+    },
+  };
+  const chunkFileNames: OutputOptions['chunkFileNames'] = ({ facadeModuleId, moduleIds }) => {
+    const ids = facadeModuleId ? [facadeModuleId, ...moduleIds] : moduleIds;
+    const root = modulePackages.get(ids[0]);
+    return root && ids.every((id) => modulePackages.get(id) === root) ? `${root}/${mainChunkName}` : mainChunkName;
+  };
+  return { plugin, chunkFileNames };
+}
+
 async function prepareBundleTarget({
   targetDir,
   staging,
@@ -106,9 +149,10 @@ async function prepareBundleTarget({
   renderOptimization,
   experimental = {},
   excludePaths,
-  subpackageDirs,
+  hasNormalSubpackages,
 }: any) {
   await mkdir(targetDir, { recursive: true });
+  const entryDir = hasNormalSubpackages ? await realpath(staging) : staging;
   const entryFiles: Record<string, any> = {};
   const templatePath = `${urlPrefix}templates/node.wxml`;
   const segmentUsingPath = `${urlPrefix}components/rn-segment/index`;
@@ -130,7 +174,7 @@ async function prepareBundleTarget({
   );
   const template = entrySource(templatePath);
   const segmentTemplate = segmentEntrySource(templatePath);
-  const segmentEntry = join(staging, `${stagingPrefix}-segment-entry.js`);
+  const segmentEntry = join(entryDir, `${stagingPrefix}-segment-entry.js`);
   const segmentComponent = join(targetDir, 'components/rn-segment/index');
   await mkdir(dirname(segmentComponent), { recursive: true });
   await mkdir(join(targetDir, 'templates'), { recursive: true });
@@ -148,9 +192,10 @@ Component(createSegmentComponent());
     }),
   ]);
   entryFiles['components/rn-segment/index'] = segmentEntry;
-  for (const [route, entry, relativeRoute] of pages) {
+  const entryPackages = new Map<string, string[]>([['', [segmentEntry]]]);
+  for (const [route, entry, relativeRoute, packageRoot = ''] of pages) {
     const outRoute = relativeRoute ?? route;
-    const entryFile = join(staging, `${stagingPrefix}-entry-${Object.keys(entryFiles).length}.js`);
+    const entryFile = join(entryDir, `${stagingPrefix}-entry-${Object.keys(entryFiles).length}.js`);
     const page = join(targetDir, outRoute);
     await mkdir(dirname(page), { recursive: true });
     let entryCode: any;
@@ -186,6 +231,9 @@ Component(createSegmentComponent());
       }),
     ]);
     entryFiles[outRoute] = entryFile;
+    const packageEntries = entryPackages.get(packageRoot);
+    if (packageEntries) packageEntries.push(entryFile);
+    else entryPackages.set(packageRoot, [entryFile]);
   }
 
   const constants = {
@@ -230,23 +278,12 @@ Component(createSegmentComponent());
     staticIslandsPlugin,
     reactCompilerPlugin,
   });
-  const chunkFileNames = subpackageDirs?.length
-    ? (chunkInfo: any) => {
-        const ids = (chunkInfo.moduleIds ?? []).filter((id: string) => !id.startsWith('\0'));
-        if (ids.length) {
-          for (const [subRoot, dirs] of subpackageDirs) {
-            if (ids.every((id: string) => dirs.some((dir: string) => id.startsWith(dir)))) {
-              return `${subRoot}/chunks/[name]-[hash].js`;
-            }
-          }
-        }
-        return 'chunks/[name]-[hash].js';
-      }
-    : 'chunks/[name]-[hash].js';
+  const chunkPlacement = hasNormalSubpackages ? subpackageChunks(entryPackages, targetDir) : undefined;
+  if (chunkPlacement) inputOptions.plugins.push(chunkPlacement.plugin);
   const outputOptions = {
     dir: targetDir,
     entryFileNames: '[name].js',
-    chunkFileNames,
+    chunkFileNames: chunkPlacement?.chunkFileNames ?? 'chunks/[name]-[hash].js',
     format: 'cjs',
     minify: true,
   };
@@ -256,7 +293,6 @@ Component(createSegmentComponent());
 export async function prepareProject(options: any) {
   const {
     project,
-    cwd,
     pages,
     subpackages = [],
     preloadRule,
@@ -278,32 +314,16 @@ export async function prepareProject(options: any) {
   const mainAndNormalPages: any[] = [
     ...pages.map(([route, entry]: any) => [route, entry, route]),
     ...normalSubpackages.flatMap((sub: any) =>
-      Object.entries(sub.pages).map(([rel, entry]: any) => [`${sub.root}/${rel}`, entry, `${sub.root}/${rel}`]),
+      Object.entries(sub.pages).map(([rel, entry]) => [`${sub.root}/${rel}`, entry, `${sub.root}/${rel}`, sub.root]),
     ),
   ];
-  const mainDirs = pages.map(([, entry]: any) => `${dirname(resolve(cwd, entry))}/`);
-  const allSubDirs = normalSubpackages.map((sub: any) => [
-    sub.root,
-    [...new Set(Object.values(sub.pages).map((entry: any) => `${dirname(resolve(cwd, entry))}/`))],
-  ]);
-  const subpackageDirs = allSubDirs.map(([root, dirs]: any, idx: number) => [
-    root,
-    dirs.filter(
-      (dir: string) =>
-        !mainDirs.some((mainDir: string) => mainDir.startsWith(dir) || dir === mainDir) &&
-        !allSubDirs.some(
-          ([, otherDirs]: any, otherIdx: number) =>
-            otherIdx !== idx && otherDirs.some((otherDir: string) => otherDir.startsWith(dir) || dir === otherDir),
-        ),
-    ),
-  ]);
   const mainTarget = await prepareBundleTarget({
     ...options,
     targetDir: project,
     stagingPrefix: 'main',
     urlPrefix: '/',
     pages: mainAndNormalPages,
-    subpackageDirs,
+    hasNormalSubpackages: normalSubpackages.length > 0,
   });
   const independentTargets = await Promise.all(
     independentSubpackages.map(async (sub: any, index: number) => {

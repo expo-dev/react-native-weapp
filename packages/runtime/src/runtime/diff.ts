@@ -70,6 +70,49 @@ function attributesChanged(before: any, after: any) {
   return keys.length !== Object.keys(before).length || keys.some((key: any) => before[key] !== after[key]);
 }
 
+function sameJSONValue(before: any, after: any): boolean {
+  if (before === after) return true;
+  if (!before || !after || typeof before !== 'object' || typeof after !== 'object') return false;
+  if (Array.isArray(after)) {
+    return (
+      Array.isArray(before) &&
+      before.length === after.length &&
+      after.every((value, index) => sameJSONValue(before[index], value))
+    );
+  }
+  if (Array.isArray(before)) return false;
+  const keys = Object.keys(after);
+  return (
+    keys.length === Object.keys(before).length &&
+    keys.every((key) => Object.hasOwn(before, key) && sameJSONValue(before[key], after[key]))
+  );
+}
+
+function diffMapAttributes(
+  before: Record<string, any>,
+  after: Record<string, any>,
+  path: string,
+  patch: Record<string, any>,
+) {
+  if (before === after) return;
+  const keys = Object.keys(after);
+  if (keys.length !== Object.keys(before).length || keys.some((key) => !Object.hasOwn(before, key))) {
+    patch[path] = after;
+    return;
+  }
+  // Native attributes are copied on render, so an unchanged marker array can have a new identity.
+  const changed = keys.filter((key) => !sameJSONValue(before[key], after[key]));
+  if (changed.length === 0) return;
+  if (
+    changed.length === keys.length ||
+    changed.some((key) => after[key] === undefined || !/^[a-zA-Z_]\w*$/.test(key))
+  ) {
+    patch[path] = after;
+    return;
+  }
+  for (const key of changed) patch[`${path}.${key}`] = after[key];
+}
+
 function diffNode(before: any, after: any, nodePath: any, patch: any, splices?: DataSplice[]) {
   if (before === after) return;
   if (before.shape || after.shape) {
@@ -105,7 +148,9 @@ function diffNode(before: any, after: any, nodePath: any, patch: any, splices?: 
       if (prevVal !== nextVal) patch[`${nodePath}.${field}`] = nextVal;
     }
   }
-  if (attributesChanged(before.attributes ?? {}, after.attributes ?? {})) {
+  if (after.type === 'map') {
+    diffMapAttributes(before.attributes ?? {}, after.attributes ?? {}, `${nodePath}.attributes`, patch);
+  } else if (attributesChanged(before.attributes ?? {}, after.attributes ?? {})) {
     patch[`${nodePath}.attributes`] = after.attributes ?? {};
   }
   if (after.childRows) diffKeyedChildren(before, after, nodePath, patch, splices);
@@ -161,7 +206,7 @@ function diffKeyedChildren(
 
 function diffChildren(previous: any, next: any, path: any, patch: any, splices?: DataSplice[]) {
   if (previous === next) return;
-  if (splices && previous.length > 0 && !(previous.length === 0 && path === 'tree' && next.length)) {
+  if (splices && previous.length > 0) {
     let prefix = 0;
     const minLen = Math.min(previous.length, next.length);
     while (prefix < minLen && previous[prefix].id === next[prefix].id) prefix++;
@@ -193,6 +238,7 @@ function diffChildren(previous: any, next: any, path: any, patch: any, splices?:
     patch[path] = next;
     return;
   }
+  const firstChildSplice = splices?.length ?? 0;
   let changedItems = 0;
   for (let index = 0; index < next.length; index++) {
     const before = previous[index];
@@ -205,6 +251,8 @@ function diffChildren(previous: any, next: any, path: any, patch: any, splices?:
         for (const key of Object.keys(patch)) {
           if (key.startsWith(`${path}[`)) delete patch[key];
         }
+        // All splices queued since entering this array are covered by its replacement.
+        if (splices) splices.length = firstChildSplice;
         patch[path] = next;
         return;
       }
